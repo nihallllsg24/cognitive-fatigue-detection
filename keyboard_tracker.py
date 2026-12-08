@@ -11,7 +11,10 @@ import threading
 from collections import deque
 
 import numpy as np
-from pynput import keyboard
+try:
+    from pynput import keyboard
+except ImportError:
+    keyboard = None
 
 MIN_HOLD_TIME_MS = 10
 MAX_HOLD_TIME_MS = 2000
@@ -32,6 +35,8 @@ class KeyboardTracker:
 
     # ---------- lifecycle ----------
     def start(self):
+        if keyboard is None:
+            return
         self._listener = keyboard.Listener(
             on_press=self._on_press, on_release=self._on_release
         )

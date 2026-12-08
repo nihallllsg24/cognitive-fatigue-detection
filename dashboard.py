@@ -213,6 +213,11 @@ if now - st.session_state.last_tick > refresh_seconds:
     fa = st.session_state.facial_monitor.get_window()
     tb = st.session_state.tab_monitor.get_window()
 
+    if not ks and not (fa and fa.get("face_detected")):
+        st.info("Waiting for valid sensor data. No fatigue prediction available.")
+        time.sleep(2)
+        st.rerun()
+
     result = st.session_state.engine.predict(
         keystroke_features=ks, facial_features=fa, tab_features=tb,
         user_id=st.session_state.user_id,
