@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+body {
+    font-family: Arial, sans-serif;
+    color: #999;
+    margin: 0;
+}
+textarea {
+    width: 96%;
+    height: 130px;
+    background: #20232b;
+    color: white;
+    border: 1px solid #555;
+    border-radius: 10px;
+    padding: 10px;
+    font-size: 16px;
+    resize: none;
+}
+button {
+    padding: 10px 18px;
+    margin: 8px 4px;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+}
+</style>
+</head>
+
+<body>
+
+<p>Optional typing exercise. Only timing statistics
+are transmitted. Do not enter personal information.</p>
+
+<button id="start">Start Tracking</button>
+<button id="stop">Stop Tracking</button>
+
+<textarea id="typing"
+placeholder="Start typing here..."
+autocomplete="off"
+spellcheck="false"
+disabled></textarea>
+
+<p id="status">Tracking inactive</p>
+<p id="metrics"></p>
+
+<script>
+
+function send(type, data={}) {
+    window.parent.postMessage({
+        isStreamlitMessage:true,
+        type:type,
+        ...data
+    }, "*");
+}
+
+function publish(value) {
+    send("streamlit:setComponentValue", {
+        value:value,
+        dataType:"json"
+    });
+}
+
+send("streamlit:componentReady", {apiVersion:1});
+send("streamlit:setFrameHeight", {height:340});
+
+const area = document.getElementById("typing");
+const status = document.getElementById("status");
+const metrics = document.getElementById("metrics");
+
+let active = false;
+let pending = new Map();
+let events = [];
+let lastRelease = null;
+let windowStart = 0;
+
+function mean(a) {
+    return a.length
+        ? a.reduce((x,y)=>x+y,0)/a.length
+        : 0;
+}
+
+function std(a) {
+    const m = mean(a);
+    return Math.sqrt(mean(a.map(x=>(x-m)**2)));
+}
+
+function resetWindow() {
+    pending.clear();
+    events = [];
+    lastRelease = null;
+    windowStart = performance.now();
+}
+
+area.addEventListener("keydown", e => {
+
+    if(!active || e.repeat || e.isComposing ||
+       e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if(e.key.length !== 1 && e.key !== "Backspace") return;
+
+    const id = e.key === "Backspace" ? "BACKSPACE" : "CHAR";
+
+    if(!pending.has(id)) {
+        pending.set(id, performance.now());
+    }
+});
+
+area.addEventListener("keyup", e => {
+
+    if(!active) return;
+
+    if(e.key.length !== 1 && e.key !== "Backspace") return;
+
+    const id = e.key === "Backspace" ? "BACKSPACE" : "CHAR";
+
+    if(!pending.has(id)) return;
+
+    const now = performance.now();
+    const pressed = pending.get(id);
+
+    pending.delete(id);
+
+    const hold = now-pressed;
+
+    const flight = lastRelease === null
+        ? null : pressed-lastRelease;
+
+    lastRelease = now;
+
+    if(hold >= 10 && hold <= 2000) {
+        events.push({
+            hold:hold,
+            flight:flight,
+            backspace:id === "BACKSPACE"
+        });
+    }
+});
+
+area.addEventListener("blur", ()=>{
+    pending.clear();
+    lastRelease = null;
+});
+
+function calculate() {
+
+    if(events.length < 3) return null;
+
+    const holds = events.map(e=>e.hold);
+
+    const flights = events
+        .filter(e=>e.flight !== null)
+        .map(e=>e.flight);
+
+    const errors = events
+        .filter(e=>e.backspace).length;
+
+    const chars = events.length-errors;
+
+    return {
+        avg_flight_time:mean(flights),
+        std_flight_time:std(flights),
+        avg_hold_time:mean(holds),
+        std_hold_time:std(holds),
+        backspace_rate:errors/events.length,
+        typing_speed_wpm:chars/5/0.5,
+        n_events:events.length,
+        timestamp:Date.now(),
+        active:true
+    };
+}
+
+setInterval(()=>{
+
+    if(!active) return;
+
+    const elapsed = performance.now()-windowStart;
+    const remaining = Math.max(
+        0, Math.ceil((30000-elapsed)/1000)
+    );
+
+    status.textContent =
+        "Tracking active | Next window: "+remaining+"s";
+
+    metrics.textContent =
+        "Keystrokes in current window: "+events.length;
+
+    if(elapsed >= 30000) {
+        const features = calculate();
+
+        publish(features || {
+            active:true,
+            n_events:0,
+            timestamp:Date.now()
+        });
+
+        resetWindow();
+    }
+
+},250);
+
+document.getElementById("start").onclick = ()=>{
+
+    if(active) return;
+
+    active = true;
+    resetWindow();
+    area.disabled = false;
+    area.value = "";
+    area.focus();
+
+    status.textContent = "Tracking active";
+};
+
+function stopTracking() {
+
+    active = false;
+    resetWindow();
+
+    area.value = "";
+    area.disabled = true;
+
+    status.textContent = "Tracking stopped";
+    metrics.textContent = "";
+
+    publish({active:false});
+}
+
+document.getElementById("stop").onclick = stopTracking;
+window.addEventListener("pagehide", stopTracking);
+
+</script>
+</body>
+</html>

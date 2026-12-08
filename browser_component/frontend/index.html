@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js"></script>
+
+<style>
+body {
+    font-family: Arial, sans-serif;
+    color: #aaaaaa;
+    margin: 0;
+}
+video {
+    width: 100%;
+    max-width: 640px;
+    border-radius: 12px;
+    background: #111;
+    transform: scaleX(-1);
+}
+button {
+    padding: 10px 20px;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    margin: 5px;
+    color: white;
+}
+#start { background: #16803c; }
+#stop { background: #dc2626; }
+#status { padding: 10px; }
+</style>
+</head>
+
+<body>
+
+<p>Camera processing takes place in your browser.
+Only calculated facial features are sent to the server.</p>
+
+<video id="video" autoplay playsinline muted></video>
+
+<div>
+<button id="start">Enable Camera</button>
+<button id="stop">Stop Camera</button>
+</div>
+
+<div id="status">Camera inactive</div>
+<div id="metrics"></div>
+
+<script>
+
+function send(type, data = {}) {
+    window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: type,
+        ...data
+    }, "*");
+}
+
+function publish(value) {
+    send("streamlit:setComponentValue", {
+        value: value,
+        dataType: "json"
+    });
+}
+
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 650});
+
+const video = document.getElementById("video");
+const status = document.getElementById("status");
+const metrics = document.getElementById("metrics");
+
+const LEFT = [33,160,158,133,153,144];
+const RIGHT = [362,385,387,263,373,380];
+
+let stream = null;
+let running = false;
+let buffer = [];
+let blinkCount = 0;
+let closedFrames = 0;
+let lastPublish = 0;
+let mesh = null;
+let generation = 0;
+
+const canvas = document.createElement("canvas");
+canvas.width = 64;
+canvas.height = 48;
+const context = canvas.getContext("2d", {
+    willReadFrequently: true
+});
+
+function distance(a,b) {
+    return Math.hypot(
+        a.x-b.x,
+        a.y-b.y,
+        a.z-b.z
+    );
+}
+
+function ear(lm, ids) {
+    const p = ids.map(i => lm[i]);
+
+    const denominator = 2 * distance(p[0],p[3]);
+
+    return denominator > 0
+        ? (distance(p[1],p[5]) +
+           distance(p[2],p[4])) / denominator
+        : 0;
+}
+
+function mar(lm) {
+    const denominator = distance(lm[61],lm[291]);
+
+    return denominator > 0
+        ? distance(lm[13],lm[14]) / denominator
+        : 0;
+}
+
+function mean(a) {
+    return a.reduce((x,y)=>x+y,0)/a.length;
+}
+
+function std(a) {
+    const m = mean(a);
+    return Math.sqrt(mean(a.map(x=>(x-m)**2)));
+}
+
+function brightness() {
+    context.drawImage(video,0,0,64,48);
+    const pixels = context.getImageData(0,0,64,48).data;
+
+    let total = 0;
+
+    for(let i=0;i<pixels.length;i+=4) {
+        total += 0.299*pixels[i]
+               + 0.587*pixels[i+1]
+               + 0.114*pixels[i+2];
+    }
+
+    return total/(pixels.length/4);
+}
+
+function noFace(message) {
+    status.textContent = message;
+    metrics.textContent = "";
+    closedFrames = 0;
+
+    if(Date.now()-lastPublish >= 1000) {
+        publish({face_detected:false});
+        lastPublish = Date.now();
+    }
+}
+
+function processResults(results) {
+
+    if(!running) return;
+
+    const now = Date.now();
+
+    buffer = buffer.filter(x => now-x.time <= 30000);
+
+    if(!results.multiFaceLandmarks?.length) {
+        noFace("No face detected");
+        return;
+    }
+
+    const lm = results.multiFaceLandmarks[0];
+
+    const e = (ear(lm,LEFT)+ear(lm,RIGHT))/2;
+    const m = mar(lm);
+    const pitch = lm[1].y-lm[10].y;
+
+    if(e < 0.2) {
+        closedFrames++;
+    } else {
+        if(closedFrames >= 3) blinkCount++;
+        closedFrames = 0;
+    }
+
+    buffer.push({
+        time:now,
+        ear:e,
+        mar:m,
+        pitch:pitch
+    });
+
+    const ears = buffer.map(x=>x.ear);
+
+    const features = {
+        avg_ear:mean(ears),
+        std_ear:std(ears),
+        avg_mar:mean(buffer.map(x=>x.mar)),
+        perclos:100*ears.filter(x=>x<0.2).length/ears.length,
+        blink_count:blinkCount,
+        head_pitch:mean(buffer.map(x=>x.pitch)),
+        face_detected:true,
+        timestamp:now,
+        samples:buffer.length
+    };
+
+    status.textContent = "Face detected";
+
+    metrics.textContent =
+        "EAR: "+e.toFixed(3)+
+        " | MAR: "+m.toFixed(3)+
+        " | Blinks: "+blinkCount+
+        " | PERCLOS: "+features.perclos.toFixed(1)+"%";
+
+    if(now-lastPublish >= 1000) {
+        publish(features);
+        lastPublish = now;
+    }
+}
+
+async function processFrame(token) {
+
+    if(!running || token !== generation) return;
+
+    try {
+        if(video.readyState >= 2) {
+            if(brightness() < 25) {
+                noFace("Insufficient lighting");
+            } else {
+                status.textContent = "Processing facial landmarks...";
+                await mesh.send({image:video});
+            }
+        }
+    } catch(error) {
+        stopCamera();
+        status.textContent = error.message;
+        return;
+    }
+
+    if(running && token === generation) {
+        requestAnimationFrame(()=>processFrame(token));
+    }
+}
+
+async function startCamera() {
+
+    if(running) return;
+
+    running = true;
+    const token = ++generation;
+
+    try {
+        status.textContent = "Initializing camera...";
+
+        if(!mesh) {
+            mesh = new FaceMesh({
+                locateFile: file =>
+                    "https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/"+file
+            });
+
+            mesh.setOptions({
+                maxNumFaces:1,
+                refineLandmarks:true,
+                minDetectionConfidence:0.5,
+                minTrackingConfidence:0.5
+            });
+
+            mesh.onResults(processResults);
+        }
+
+        const captured = await navigator.mediaDevices.getUserMedia({
+            video:{
+                width:640,
+                height:480,
+                frameRate:30
+            },
+            audio:false
+        });
+
+        if(!running || token !== generation) {
+            captured.getTracks().forEach(t=>t.stop());
+            return;
+        }
+
+        stream = captured;
+        video.srcObject = stream;
+        await video.play();
+
+        status.textContent = "Loading MediaPipe model...";
+        await mesh.initialize();
+        status.textContent = "MediaPipe initialized";
+
+        status.textContent = "Camera active";
+        processFrame(token);
+
+    } catch(error) {
+        stopCamera();
+        status.textContent = "Error: "+error.message;
+    }
+}
+
+function stopCamera() {
+    running = false;
+    generation++;
+
+    if(stream) {
+        stream.getTracks().forEach(t=>t.stop());
+    }
+
+    stream = null;
+    video.srcObject = null;
+    buffer = [];
+    blinkCount = 0;
+    closedFrames = 0;
+    lastPublish = 0;
+
+    status.textContent = "Camera stopped";
+    metrics.textContent = "";
+
+    publish({face_detected:false});
+}
+
+document.getElementById("start").onclick = startCamera;
+document.getElementById("stop").onclick = stopCamera;
+
+window.addEventListener("pagehide", stopCamera);
+
+</script>
+</body>
+</html>

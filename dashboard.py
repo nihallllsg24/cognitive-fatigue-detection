@@ -13,12 +13,10 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 import streamlit as st
-import matplotlib.pyplot as plt
 
-from keyboard_tracker import KeyboardTracker
-from facial_tracker import FacialTracker
-from window_tracker import WindowTracker
-from fusion_engine import AdaptiveFatigueEngine
+from uuid import uuid4
+from browser_component import browser_tracker, browser_keyboard
+from browser_engine import BrowserFatigueEngine
 
 st.set_page_config(page_title="Cognitive Fatigue Monitor", layout="wide")
 
@@ -124,7 +122,7 @@ def build_explanation(result, deviations):
 
     return (
         f"{body.capitalize()} — {verdict}. "
-        f"Confidence: {result.confidence:.0f}%.  \n\n"
+        f"Uncalibrated model indicator: {result.confidence:.0f}%.  \n\n"
         f"Window fatigue score: **{result.fatigue_score:.3f}**"
     )
 
@@ -132,7 +130,7 @@ def build_explanation(result, deviations):
 def add_alert_log_entry(result, session_minutes):
     ts_str = datetime.now().strftime("%H:%M:%S")
     if result.label == "ALERT":
-        msg = f"You're performing well (score: {result.fatigue_score*100:.0f}%). Session time: {session_minutes:.0f} min."
+        msg = f"Model classified this window as alert (score: {result.fatigue_score*100:.0f}%). Session time: {session_minutes:.0f} min."
         css_class, icon = "alert-ok", "✅ Alert"
     else:
         pretty = "Mild Fatigue" if result.label == "MILD_FATIGUE" else "Severe Fatigue"
@@ -147,16 +145,15 @@ def add_alert_log_entry(result, session_minutes):
 
 # ---------------- one-time setup ----------------
 if "engine" not in st.session_state:
-    st.session_state.engine = AdaptiveFatigueEngine()
-    st.session_state.ks_monitor = KeyboardTracker()
-    st.session_state.facial_monitor = FacialTracker()
-    st.session_state.tab_monitor = WindowTracker()
-
-    st.session_state.ks_monitor.start()
-    st.session_state.facial_monitor.start()
-    st.session_state.tab_monitor.start()
-
-    st.session_state.user_id = "user_001"
+    st.session_state.engine = BrowserFatigueEngine()
+    st.session_state.user_id = uuid4().hex
+    st.session_state.last_face_stamp = None
+    st.session_state.last_key_stamp = None
+    st.session_state.face_seen = 0.0
+    st.session_state.key_seen = 0.0
+    st.session_state.previous_face = None
+    st.session_state.previous_keys = None
+    st.session_state.previous_sources = (False, False)
     st.session_state.last_tick = 0.0
     st.session_state.last_result = None
     st.session_state.breaks_taken = 0
@@ -170,15 +167,14 @@ if "engine" not in st.session_state:
 # ---------------- sidebar controls ----------------
 with st.sidebar:
     st.header("Controls")
-    user_id = st.text_input("User ID", value=st.session_state.user_id)
-    st.session_state.user_id = user_id
+    st.caption("Private session: " + st.session_state.user_id[:8])
     refresh_seconds = st.slider("Refresh interval (sec)", 2, 15, 5)
 
     if st.button("☕ I took a break"):
         st.session_state.breaks_taken += 1
         st.session_state.last_break = time.time()
-        st.session_state.engine._save_baseline(st.session_state.user_id, 0.2)
-        st.success("Baseline reset — nice work.")
+        st.session_state.engine._seq_buffer.pop(st.session_state.user_id, None)
+        st.success("Break recorded. Keyboard sequence reset.")
 
     st.divider()
     st.subheader("Session Summary")
@@ -191,43 +187,97 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Live Camera Feed")
-    frame = st.session_state.facial_monitor.get_frame()
-    if frame is not None:
-        st.image(frame, channels="RGB", width=260, caption="Live face capture")
-    else:
-        st.caption("Waiting for camera...")
+    face = browser_tracker(key="camera")
 
     st.divider()
     st.markdown(
         """<div class="privacy-box">🔒 <b>No key characters are stored.</b><br>
         Only timing metadata and facial geometry ratios are processed.
-        All data stays on-device.</div>""",
+        Camera frames and typed text remain in your browser. Aggregate features are sent to the server. Prediction history is kept in session memory.</div>""",
         unsafe_allow_html=True,
     )
-    st.caption("Cognitive Fatigue Monitor v1.1 | On-device inference")
+    st.caption("Cognitive Fatigue Monitor v1.1 | Browser-assisted inference")
 
-# ---------------- tick the fusion engine ----------------
-now = time.time()
-if now - st.session_state.last_tick > refresh_seconds:
-    ks = st.session_state.ks_monitor.get_window()
-    fa = st.session_state.facial_monitor.get_window()
-    tb = st.session_state.tab_monitor.get_window()
+# ---------------- browser keyboard ----------------
 
-    if not ks and not (fa and fa.get("face_detected")):
-        st.info("Waiting for valid sensor data. No fatigue prediction available.")
-        time.sleep(2)
-        st.rerun()
+st.title("Cognitive Fatigue Monitor")
 
-    result = st.session_state.engine.predict(
-        keystroke_features=ks, facial_features=fa, tab_features=tb,
-        user_id=st.session_state.user_id,
+st.warning(
+    "Experimental fatigue estimation using models trained on "
+    "synthetic data. Not a medical or safety assessment."
+)
+
+with st.expander("Keyboard Tracking Exercise", expanded=True):
+    keys = browser_keyboard(key="keyboard")
+
+ss = st.session_state
+now = time.monotonic()
+
+if face != ss.previous_face:
+    ss.previous_face = face
+    ss.face_seen = now
+
+if keys != ss.previous_keys:
+    ss.previous_keys = keys
+    ss.key_seen = now
+
+fa = face if (
+    face
+    and face.get("face_detected")
+    and face.get("samples", 0) >= 10
+    and now - ss.face_seen <= 5
+) else None
+
+ks = keys if (
+    keys
+    and keys.get("active")
+    and keys.get("n_events", 0) >= 3
+    and now - ss.key_seen <= 35
+) else None
+
+face_stamp = fa.get("timestamp") if fa else None
+key_stamp = ks.get("timestamp") if ks else None
+
+new_face = bool(fa and face_stamp != ss.last_face_stamp)
+new_keys = bool(ks and key_stamp != ss.last_key_stamp)
+
+sources = (bool(fa), bool(ks))
+
+if sources != ss.previous_sources:
+    ss.last_result = None
+    ss.last_deviations = {}
+    ss.previous_sources = sources
+
+if not ks:
+    ss.engine._seq_buffer.pop(ss.user_id, None)
+
+if not fa and not ks:
+    ss.last_result = None
+    ss.last_deviations = {}
+
+elif new_keys or (
+    new_face and not ks
+    and now - ss.last_tick >= refresh_seconds
+):
+    result = ss.engine.predict(
+        keystroke_features=ks if new_keys else None,
+        facial_features=fa,
+        tab_features=None,
+        user_id=ss.user_id
     )
-    st.session_state.last_result = result
-    st.session_state.last_tick = now
-    st.session_state.label_counts[result.label] += 1
+
+    ss.last_result = result
+    ss.last_tick = now
+    ss.last_face_stamp = face_stamp
+
+    if new_keys:
+        ss.last_key_stamp = key_stamp
+
+    ss.label_counts[result.label] += 1
 
     combined_feats = {}
-    if ks:
+
+    if new_keys:
         combined_feats.update({
             "Flight Time": ks["avg_flight_time"],
             "Key Hold Time": ks["avg_hold_time"],
@@ -236,24 +286,46 @@ if now - st.session_state.last_tick > refresh_seconds:
             "Speed Variability": ks["std_flight_time"],
             "Error Rate": ks["backspace_rate"] * 100,
         })
+
     if fa:
         combined_feats.update({
             "Blink Rate": fa["blink_count"],
             "PERCLOS": fa["perclos"],
         })
-    st.session_state.last_deviations = st.session_state.baseline.update_and_deviate(combined_feats)
+
+    ss.last_deviations = ss.baseline.update_and_deviate(
+        combined_feats
+    )
+
     add_alert_log_entry(result, session_min)
 
-result = st.session_state.last_result
-deviations = st.session_state.last_deviations
+result = ss.last_result
+deviations = ss.last_deviations
+
+sequence_length = len(
+    ss.engine._seq_buffer.get(ss.user_id, [])
+)
+
+a, b, c = st.columns(3)
+
+a.metric("MLP", "Active" if fa else "Waiting")
+b.metric("SVM", "Active" if ks else "Waiting")
+c.metric(
+    "Bi-LSTM",
+    "Ready" if sequence_length >= 10
+    else f"{sequence_length}/10 windows"
+)
+
+if result is None:
+    st.info("Waiting for a valid sensor prediction.")
 
 # ---------------- header ----------------
-st.title(" Cognitive Fatigue Monitor")
+
 st.caption("Real-time adaptive fatigue detection via keystroke dynamics & facial analytics.")
 
 if result:
     banner = {
-        "ALERT": ("🟢 You're alert", "success"),
+        "ALERT": ("🟢 Model classification: Alert", "success"),
         "MILD_FATIGUE": ("🟡 Mild fatigue detected — consider a short break", "warning"),
         "SEVERE_FATIGUE": ("🔴 Significant fatigue detected — take a break", "error"),
     }[result.label]
@@ -266,27 +338,26 @@ main_left, main_right = st.columns([2, 1])
 with main_left:
     st.subheader("📊 Signal Contributions")
     if result and result.explain:
-        svm_p = result.explain.get("svm_probs", [0, 0, 0])
-        lstm_p = result.explain.get("lstm_probs", [0, 0, 0])
-        mlp_p = result.explain.get("mlp_probs", [0, 0, 0])
-        fused_p = result.explain.get("fused_probs", [0, 0, 0])
+        names = {
+            "keystroke_fatigue_prob": "SVM",
+            "facial_fatigue_prob": "MLP",
+            "sequence_fatigue_prob": "Bi-LSTM"
+        }
 
-        fig, ax = plt.subplots(figsize=(6, 3))
-        x = np.arange(len(CLASS_NAMES))
-        width = 0.2
-        ax.bar(x - 1.5*width, np.array(svm_p)*100, width, label="Keystroke", color="#4c72b0")
-        ax.bar(x - 0.5*width, np.array(mlp_p)*100, width, label="Facial", color="#c44e52")
-        ax.bar(x + 0.5*width, np.array(fused_p)*100, width, label="Fused", color="#dd8452")
-        ax.bar(x + 1.5*width, np.array(lstm_p)*100, width, label="Sequence", color="#55a868")
-        ax.set_xticks(x); ax.set_xticklabels(CLASS_NAMES)
-        ax.set_ylabel("Probability (%)"); ax.set_ylim(0, 100)
-        ax.legend(fontsize=8, loc="upper right")
-        fig.patch.set_alpha(0); ax.set_facecolor("none")
-        ax.tick_params(colors="#cfd3d6"); ax.xaxis.label.set_color("#cfd3d6")
-        ax.yaxis.label.set_color("#cfd3d6")
-        for spine in ax.spines.values():
-            spine.set_color("#555")
-        st.pyplot(fig, clear_figure=True)
+        contributions = {
+            label: result.explain[key] * 100
+            for key, label in names.items()
+            if key in result.explain
+        }
+
+        if contributions:
+            st.bar_chart(
+                pd.DataFrame.from_dict(
+                    contributions,
+                    orient="index",
+                    columns=["Severe-class probability (%)"]
+                )
+            )
     else:
         st.write("Waiting for first prediction...")
 
@@ -299,15 +370,40 @@ with main_left:
     else:
         st.write("Baseline not established yet — keep working normally.")
 
-    st.subheader("🪟 Tab Switch Timeline (Last 10 min)")
-    labels, counts = st.session_state.tab_monitor.get_timeline(bin_minutes=1, total_minutes=10)
-    tl_df = pd.DataFrame({"Minutes ago": labels, "Switches": counts}).set_index("Minutes ago")
-    st.bar_chart(tl_df)
-    if not st.session_state.tab_monitor.get_window()["available"]:
-        st.caption("⚠ Tab-switch tracking needs pywin32 and only works on Windows.")
+    st.subheader("Keyboard Analytics")
+
+    if ks:
+        a, b = st.columns(2)
+
+        a.metric(
+            "Typing Speed",
+            f'{ks["typing_speed_wpm"]:.1f} WPM'
+        )
+
+        b.metric(
+            "Hold Time",
+            f'{ks["avg_hold_time"]:.1f} ms'
+        )
+
+        a.metric(
+            "Flight Time",
+            f'{ks["avg_flight_time"]:.1f} ms'
+        )
+
+        b.metric(
+            "Backspace Rate",
+            f'{ks["backspace_rate"]*100:.1f}%'
+        )
+    else:
+        st.info("Complete a 30-second typing window.")
+
+    st.caption(
+        "OS-wide window switching is unavailable "
+        "in this browser implementation."
+    )
 
     st.subheader(" Facial Analytics — Live")
-    fa_now = st.session_state.facial_monitor.get_window()
+    fa_now = fa
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         val = f"{fa_now['avg_ear']:.3f}" if fa_now else "—"
@@ -361,7 +457,7 @@ alert_pct = st.session_state.label_counts["ALERT"] / total * 100
 mild_pct = st.session_state.label_counts["MILD_FATIGUE"] / total * 100
 severe_pct = st.session_state.label_counts["SEVERE_FATIGUE"] / total * 100
 st.caption(
-    f"Cognitive Fatigue Monitor | All processing on-device | No data stored or transmitted | "
+    f"Cognitive Fatigue Monitor | Browser feature extraction | Session-local history | "
     f"Session: {session_min:.0f} min | Alert {alert_pct:.0f}% | Mild {mild_pct:.0f}% | Severe {severe_pct:.0f}%"
 )
 
@@ -375,9 +471,25 @@ if history:
 else:
     st.write("No history yet — wait for the first tick.")
 
-# ---------------- auto-refresh loop ----------------
-time.sleep(1)
-if hasattr(st, "rerun"):
-    st.rerun()
-else:
-    st.experimental_rerun()
+
+
+# Periodic sensor expiry check
+@st.fragment(run_every=2)
+def check_sensor_timeout():
+    ss = st.session_state
+    now = time.monotonic()
+
+    face_expired = (
+        ss.previous_sources[0]
+        and now - ss.face_seen > 5
+    )
+
+    key_expired = (
+        ss.previous_sources[1]
+        and now - ss.key_seen > 35
+    )
+
+    if face_expired or key_expired:
+        st.rerun()
+
+check_sensor_timeout()
